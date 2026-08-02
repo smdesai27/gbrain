@@ -15,6 +15,9 @@ import type { BrainEngine } from './engine.ts';
 import type { PageType, EffectiveDateSource } from './types.ts';
 import { ensureWellFormed } from './text-safe.ts';
 import { slugifyPath } from './sync.ts';
+// Type-only: erased at runtime, so no import cycle with the schema-pack
+// barrel (which reaches back into core for the engine types).
+import type { PackFrontmatterRule } from './schema-pack/frontmatter-links.ts';
 
 /**
  * v0.42.7 — link-extraction version stamp. Bump this ISO timestamp whenever the
@@ -502,7 +505,16 @@ export async function extractPageLinks(
   frontmatter: Record<string, unknown>,
   pageType: PageType,
   resolver: SlugResolver,
-  opts: { globalBasename?: boolean; skipFrontmatter?: boolean } = {},
+  opts: {
+    globalBasename?: boolean;
+    skipFrontmatter?: boolean;
+    /**
+     * Active schema pack's lowered `frontmatter_links` rules. Callers get
+     * these from `packFrontmatterLinkRules(resolvedPack.manifest)`. Omitted
+     * = built-in `FRONTMATTER_LINK_MAP` only (pre-existing behavior).
+     */
+    packFrontmatterLinks?: ReadonlyArray<PackFrontmatterRule>;
+  } = {},
 ): Promise<PageLinksResult> {
   const candidates: LinkCandidate[] = [];
 
@@ -635,7 +647,9 @@ export async function extractPageLinks(
   // path needed `resolveBasenameMatches` on the real resolver.
   let fmUnresolved: UnresolvedFrontmatterRef[] = [];
   if (!opts.skipFrontmatter) {
-    const fm = await extractFrontmatterLinks(slug, pageType, frontmatter, resolver, opts.globalBasename);
+    const fm = await extractFrontmatterLinks(
+      slug, pageType, frontmatter, resolver, opts.globalBasename, opts.packFrontmatterLinks,
+    );
     candidates.push(...fm.candidates);
     fmUnresolved = fm.unresolved;
   }
@@ -1154,6 +1168,22 @@ export interface FrontmatterExtractResult {
  * Arrays of strings: each entry resolved independently.
  * Arrays of objects: uses the `name` or `slug` property (codex tension 6.3).
  * Non-string / non-object entries: silently skipped (log-only).
+ *
+ * `packRules` (optional) carries the ACTIVE SCHEMA PACK's declared
+ * `frontmatter_links`, lowered by
+ * `src/core/schema-pack/frontmatter-links.ts::packFrontmatterLinkRules`.
+ * Before this existed, pack-declared rules were validated + linted +
+ * graphed and then consumed by nothing: this function only ever walked
+ * `FRONTMATTER_LINK_MAP`, so a pack author's rule created zero links.
+ *
+ * Pack rules EXTEND the built-in map; they do NOT override it. A field
+ * already claimed by a built-in mapping for this page type keeps the
+ * built-in behavior, because `FrontmatterLinkSchema` cannot express
+ * `direction` — reinterpreting a built-in `incoming` rule (`key_people`,
+ * `attendees`, `investors`) as `outgoing` would silently flip the
+ * direction of existing edges for every gbrain-base brain, since
+ * `gbrain-base.yaml` redeclares the entire built-in map. Overriding a
+ * built-in field needs a `direction` field on the manifest schema first.
  */
 export async function extractFrontmatterLinks(
   slug: string,
@@ -1161,82 +1191,120 @@ export async function extractFrontmatterLinks(
   frontmatter: Record<string, unknown>,
   resolver: SlugResolver,
   globalBasename = false,
+  packRules: ReadonlyArray<PackFrontmatterRule> = [],
 ): Promise<FrontmatterExtractResult> {
   const candidates: LinkCandidate[] = [];
   const unresolved: UnresolvedFrontmatterRef[] = [];
 
+  /**
+   * Resolve one frontmatter field's value(s) into candidates. Shared by the
+   * built-in map and the pack-rule pass so the two cannot drift on entry
+   * coercion (scalar vs list vs object), wikilink unwrapping, basename
+   * fallback, or edge provenance.
+   */
+  const emitField = async (
+    field: string,
+    dirHint: string | string[],
+    linkType: string,
+    direction: 'outgoing' | 'incoming',
+  ): Promise<void> => {
+    const value = frontmatter[field];
+    if (value == null) return;
+    // Scalar and list both work: a bare `domains: x` is treated as a
+    // one-element list. (Deliberately NOT `normalizeAliasList` — that
+    // normalizer lowercases + NFKC-folds + comma-splits for the
+    // page_aliases projection, and it drops the object entries and
+    // `[[wikilink]]` values this path has supported since v0.13.)
+    const entries = Array.isArray(value) ? value : [value];
+
+    for (const entry of entries) {
+      // Extract the name to resolve. Strings pass through; objects use
+      // the `name` / `slug` / `title` field in that preference order.
+      let name: string | null = null;
+      let contextExtra = '';
+      if (typeof entry === 'string') {
+        name = entry;
+      } else if (entry && typeof entry === 'object') {
+        const obj = entry as Record<string, unknown>;
+        const n = obj.name ?? obj.slug ?? obj.title;
+        if (typeof n === 'string') {
+          name = n;
+          // Carry interesting object fields (role, title) into the context.
+          const extras: string[] = [];
+          if (typeof obj.role === 'string') extras.push(obj.role);
+          if (typeof obj.title === 'string' && obj.title !== n) extras.push(obj.title);
+          if (extras.length > 0) contextExtra = ` (${extras.join(', ')})`;
+        }
+      }
+      if (!name) continue;   // skip numbers, nulls, malformed objects
+
+      // Accept Obsidian `[[wikilink]]` values in frontmatter link fields by
+      // unwrapping to the bare target before resolution. Bare titles pass
+      // through unchanged; the original `name` is preserved for the
+      // unresolved report and edge context.
+      const linkTarget = unwrapWikilink(name);
+      let resolved = await resolver.resolve(linkTarget, dirHint);
+      if (!resolved && globalBasename && typeof resolver.resolveBasenameMatches === 'function') {
+        // Issue #972 follow-up: extend global_basename resolution to
+        // frontmatter link fields. resolve() can't reach a bare-title
+        // wikilink value (e.g. `sources: "[[2025-12-25_mentor-extraction]]"`)
+        // — it has no '/', so the slug-direct getPage is skipped, and the
+        // field's dirHint may name folders that don't exist in this brain,
+        // so the dir-scoped exact + fuzzy steps miss too. When
+        // link_resolution.global_basename is on, fall back to the SAME
+        // basename index the body bare-wikilink pass uses. Unique-match-only:
+        // ambiguous basenames (e.g. archive duplicates, generic hubs like
+        // `_index`) stay unresolved rather than create a wrong edge.
+        const matches = (await resolver.resolveBasenameMatches(linkTarget))
+          .filter((s) => s !== slug);
+        if (matches.length === 1) resolved = matches[0];
+      }
+      if (!resolved) {
+        // Never fabricate an edge to a page that doesn't exist — the value
+        // goes to the unresolved report so the gap is visible in the
+        // extract / put_page summary instead of vanishing.
+        unresolved.push({ field, name });
+        continue;
+      }
+
+      // Outgoing: page → resolved. Incoming: resolved → page.
+      const fromSlug = direction === 'outgoing' ? slug : resolved;
+      const toSlug   = direction === 'outgoing' ? resolved : slug;
+      // Context enrichment (review Finding 7): readable in backlink panels
+      // and search snippets instead of bare `frontmatter.key_people`.
+      const context = `frontmatter.${field}: ${name}${contextExtra}`;
+
+      candidates.push({
+        fromSlug,
+        targetSlug: toSlug,
+        linkType,
+        context,
+        linkSource: 'frontmatter',
+        originSlug: slug,       // the page whose frontmatter created this edge
+        originField: field,
+      });
+    }
+  };
+
+  // Pass 1: the built-in map. Authoritative for every field it claims —
+  // it carries `direction` + curated `dirHint`, neither of which the pack
+  // manifest schema can express.
+  const builtinFields = new Set<string>();
   for (const mapping of FRONTMATTER_LINK_MAP) {
     if (mapping.pageType && mapping.pageType !== pageType) continue;
     for (const field of mapping.fields) {
-      const value = frontmatter[field];
-      if (value == null) continue;
-      const entries = Array.isArray(value) ? value : [value];
-
-      for (const entry of entries) {
-        // Extract the name to resolve. Strings pass through; objects use
-        // the `name` / `slug` / `title` field in that preference order.
-        let name: string | null = null;
-        let contextExtra = '';
-        if (typeof entry === 'string') {
-          name = entry;
-        } else if (entry && typeof entry === 'object') {
-          const obj = entry as Record<string, unknown>;
-          const n = obj.name ?? obj.slug ?? obj.title;
-          if (typeof n === 'string') {
-            name = n;
-            // Carry interesting object fields (role, title) into the context.
-            const extras: string[] = [];
-            if (typeof obj.role === 'string') extras.push(obj.role);
-            if (typeof obj.title === 'string' && obj.title !== n) extras.push(obj.title);
-            if (extras.length > 0) contextExtra = ` (${extras.join(', ')})`;
-          }
-        }
-        if (!name) continue;   // skip numbers, nulls, malformed objects
-
-        // Accept Obsidian `[[wikilink]]` values in frontmatter link fields by
-        // unwrapping to the bare target before resolution. Bare titles pass
-        // through unchanged; the original `name` is preserved for the
-        // unresolved report and edge context.
-        const linkTarget = unwrapWikilink(name);
-        let resolved = await resolver.resolve(linkTarget, mapping.dirHint);
-        if (!resolved && globalBasename && typeof resolver.resolveBasenameMatches === 'function') {
-          // Issue #972 follow-up: extend global_basename resolution to
-          // frontmatter link fields. resolve() can't reach a bare-title
-          // wikilink value (e.g. `sources: "[[2025-12-25_mentor-extraction]]"`)
-          // — it has no '/', so the slug-direct getPage is skipped, and the
-          // field's dirHint may name folders that don't exist in this brain,
-          // so the dir-scoped exact + fuzzy steps miss too. When
-          // link_resolution.global_basename is on, fall back to the SAME
-          // basename index the body bare-wikilink pass uses. Unique-match-only:
-          // ambiguous basenames (e.g. archive duplicates, generic hubs like
-          // `_index`) stay unresolved rather than create a wrong edge.
-          const matches = (await resolver.resolveBasenameMatches(linkTarget))
-            .filter((s) => s !== slug);
-          if (matches.length === 1) resolved = matches[0];
-        }
-        if (!resolved) {
-          unresolved.push({ field, name });
-          continue;
-        }
-
-        // Outgoing: page → resolved. Incoming: resolved → page.
-        const fromSlug = mapping.direction === 'outgoing' ? slug : resolved;
-        const toSlug   = mapping.direction === 'outgoing' ? resolved : slug;
-        // Context enrichment (review Finding 7): readable in backlink panels
-        // and search snippets instead of bare `frontmatter.key_people`.
-        const context = `frontmatter.${field}: ${name}${contextExtra}`;
-
-        candidates.push({
-          fromSlug,
-          targetSlug: toSlug,
-          linkType: mapping.type,
-          context,
-          linkSource: 'frontmatter',
-          originSlug: slug,       // the page whose frontmatter created this edge
-          originField: field,
-        });
-      }
+      builtinFields.add(field);
+      await emitField(field, mapping.dirHint, mapping.type, mapping.direction);
     }
+  }
+
+  // Pass 2: pack-declared rules, for fields the built-in map does not claim.
+  // Direction is always `outgoing` (page → target), the only direction
+  // `FrontmatterLinkSchema` can currently express.
+  for (const rule of packRules) {
+    if (rule.pageType !== pageType) continue;
+    if (builtinFields.has(rule.field)) continue;
+    await emitField(rule.field, rule.dirHints, rule.linkType, 'outgoing');
   }
 
   return { candidates, unresolved };

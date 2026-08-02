@@ -117,6 +117,17 @@ export {
 } from './link-inference.ts';
 
 export {
+  packFrontmatterLinkRules,
+  type PackFrontmatterRule,
+} from './frontmatter-links.ts';
+
+export {
+  PER_SOURCE_PACK_KEY_PREFIX,
+  perSourcePackKey,
+  loadPerSourcePackOverrides,
+} from './per-source-config.ts';
+
+export {
   expertTypesFromPack,
   expertTypesFromPackOrThrow,
 } from './expert-types.ts';

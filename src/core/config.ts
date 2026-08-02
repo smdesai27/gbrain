@@ -1112,6 +1112,12 @@ export const KNOWN_CONFIG_KEY_PREFIXES: readonly string[] = [
   'autopilot.',         // autopilot.nightly_quality_probe.*, autopilot.auto_drain.* (#1685)
   'chronicle.',         // chronicle.tz + future Life Chronicle knobs (#2390)
   'self_upgrade.',      // v0.42 self-upgrade (mode, quiet_hours, state)
+  // Tier 3 of the schema-pack resolution chain: `schema_pack.source.<id>`.
+  // A prefix, not a literal key, because `<id>` is an arbitrary source id.
+  // Read by `src/core/schema-pack/per-source-config.ts`; before that reader
+  // existed `config set` rejected the key as unknown and `--force` warned
+  // (accurately) that nothing read it.
+  'schema_pack.source.',
 ];
 
 /**

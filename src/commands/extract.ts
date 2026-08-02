@@ -41,6 +41,7 @@ import {
   buildBasenameIndex, queryBasenameIndex, stripCodeBlocks,
   type UnresolvedFrontmatterRef, type LinkCandidate,
 } from '../core/link-extraction.ts';
+import type { PackFrontmatterRule } from '../core/schema-pack/frontmatter-links.ts';
 import { createProgress } from '../core/progress.ts';
 import { getCliOptions, cliOptsToProgressOptions } from '../core/cli-options.ts';
 import { pathToSlug, slugifyPath, pruneDir, isSyncable } from '../core/sync.ts';
@@ -1396,6 +1397,27 @@ export async function extractTimelineForSlugs(
   return created;
 }
 
+/**
+ * Lower the active schema pack's `frontmatter_links` into extractor rules,
+ * once per extract run. Best-effort per the D4 EMPTY-FILTER posture: a
+ * missing/corrupt pack yields `[]` (built-in `FRONTMATTER_LINK_MAP` only),
+ * never an aborted extract.
+ *
+ * `remote: false` — `gbrain extract` is a local CLI command, which is the
+ * trusted tier the pack resolution chain expects.
+ */
+async function loadPackFrontmatterRules(sourceId?: string): Promise<PackFrontmatterRule[]> {
+  try {
+    const { loadActivePack } = await import('../core/schema-pack/load-active.ts');
+    const { loadConfig } = await import('../core/config.ts');
+    const { packFrontmatterLinkRules } = await import('../core/schema-pack/frontmatter-links.ts');
+    const resolved = await loadActivePack({ cfg: loadConfig(), remote: false, sourceId });
+    return packFrontmatterLinkRules(resolved.manifest);
+  } catch {
+    return [];
+  }
+}
+
 // ─── DB-source extractors (v0.10.3 graph layer) ────────────────────────────
 //
 // Iterate pages from engine.getAllSlugs() and engine.getPage() instead of
@@ -1434,6 +1456,10 @@ async function extractLinksFromDB(
   // Issue #972: opt-in global-basename wikilink resolution. Read once
   // per extract run; threaded into each extractPageLinks call.
   const globalBasename = await isGlobalBasenameEnabled(engine);
+  // Active pack's declared `frontmatter_links`. Resolved once per run and
+  // threaded into each extractPageLinks call, same lifecycle as the
+  // resolver and the globalBasename flag.
+  const packFrontmatterLinks = await loadPackFrontmatterRules(sourceIdFilter);
   // v0.32.8: listAllPageRefs enumerates (slug, source_id) so we can thread
   // sourceId to getPage AND build a cross-source resolution map for link
   // disambiguation. Pre-fix used getAllSlugs() which collapsed
@@ -1516,7 +1542,7 @@ async function extractLinksFromDB(
     // basename lookup; off by default for back-compat.
     const extracted = await extractPageLinks(
       slug, fullContent, page.frontmatter, page.type, resolver,
-      { skipFrontmatter: !includeFrontmatter, globalBasename },
+      { skipFrontmatter: !includeFrontmatter, globalBasename, packFrontmatterLinks },
     );
     unresolved.push(...extracted.unresolved);
 
@@ -1766,6 +1792,7 @@ export async function extractStaleFromDB(
   // extractLinksFromDB (including the codex-[P1] `sourceId` scoping).
   const resolver = makeResolver(engine, { mode: 'batch', sourceId: sourceIdFilter });
   const globalBasename = await isGlobalBasenameEnabled(engine);
+  const packFrontmatterLinks = await loadPackFrontmatterRules(sourceIdFilter);
   const allRefs = await engine.listAllPageRefs();
   const allSlugs = new Set<string>();
   const slugToSources = new Map<string, string[]>();
@@ -1802,7 +1829,7 @@ export async function extractStaleFromDB(
       const fullContent = page.compiled_truth + '\n' + page.timeline;
       const extracted = await extractPageLinks(
         page.slug, fullContent, page.frontmatter, page.type, resolver,
-        { skipFrontmatter: !includeFrontmatter, globalBasename },
+        { skipFrontmatter: !includeFrontmatter, globalBasename, packFrontmatterLinks },
       );
       for (const c of extracted.candidates) {
         const r = resolveCandidateSources(c, page.slug, page.source_id, allSlugs, slugToSources);

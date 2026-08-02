@@ -17,6 +17,7 @@ import { dedupResults } from './search/dedup.ts';
 import { captureEvalCandidate, isEvalCaptureEnabled, isEvalScrubEnabled } from './eval-capture.ts';
 import type { HybridSearchMeta } from './types.ts';
 import { extractPageLinks, isAutoLinkEnabled, isAutoTimelineEnabled, isGlobalBasenameEnabled, parseTimelineEntries, makeResolver, type UnresolvedFrontmatterRef } from './link-extraction.ts';
+import type { PackFrontmatterRule } from './schema-pack/frontmatter-links.ts';
 import { isFactsBackstopEligible } from './facts/eligibility.ts';
 import { stripTakesFence } from './takes-fence.ts';
 import { stripFactsFence } from './facts-fence.ts';
@@ -1113,18 +1114,28 @@ const put_page: Operation = {
     // page_types. Best-effort: pack load failure falls back to legacy inferType
     // (parity gate preserved). Federated-read closure correction is T19's scope.
     let activePack: { page_types: ReadonlyArray<{ name: string; path_prefixes: ReadonlyArray<string> }> } | undefined;
+    // Pack-declared `frontmatter_links`, lowered for the auto-link pass
+    // below. Loaded from the SAME resolved pack so type inference and
+    // frontmatter-edge inference can never disagree about which pack is
+    // active for this write.
+    let packFrontmatterLinks: PackFrontmatterRule[] | undefined;
     try {
       const { loadActivePack } = await import('./schema-pack/load-active.ts');
       const { loadConfig } = await import('./config.ts');
+      const { loadPerSourcePackOverrides } = await import('./schema-pack/per-source-config.ts');
       const resolved = await loadActivePack({
         cfg: loadConfig(),
         remote: ctx.remote === false ? false : true,
         sourceId: ctx.sourceId,
+        perSourceDb: ctx.sourceId ? await loadPerSourcePackOverrides(ctx.engine) : undefined,
       });
       activePack = { page_types: resolved.manifest.page_types };
+      const { packFrontmatterLinkRules } = await import('./schema-pack/frontmatter-links.ts');
+      packFrontmatterLinks = packFrontmatterLinkRules(resolved.manifest);
     } catch {
       // Pack load failed; fall through to legacy inferType behavior.
       activePack = undefined;
+      packFrontmatterLinks = undefined;
     }
     const result = await importFromContent(ctx.engine, slug, p.content as string, {
       noEmbed,
@@ -1271,7 +1282,10 @@ const put_page: Operation = {
       try {
         const enabled = await isAutoLinkEnabled(ctx.engine);
         if (enabled) {
-          autoLinks = await runAutoLink(ctx.engine, slug, result.parsedPage, ctx.sourceId ? { sourceId: ctx.sourceId } : undefined);
+          autoLinks = await runAutoLink(ctx.engine, slug, result.parsedPage, {
+            ...(ctx.sourceId ? { sourceId: ctx.sourceId } : {}),
+            ...(packFrontmatterLinks ? { packFrontmatterLinks } : {}),
+          });
         }
       } catch (e) {
         autoLinks = { error: e instanceof Error ? e.message : String(e) };
@@ -1452,7 +1466,7 @@ async function runAutoLink(
   engine: BrainEngine,
   slug: string,
   parsed: { type: PageType; compiled_truth: string; timeline: string; frontmatter: Record<string, unknown> },
-  opts?: { sourceId?: string },
+  opts?: { sourceId?: string; packFrontmatterLinks?: ReadonlyArray<PackFrontmatterRule> },
 ): Promise<{ created: number; removed: number; errors: number; unresolved: UnresolvedFrontmatterRef[] }> {
   const fullContent = parsed.compiled_truth + '\n' + parsed.timeline;
   // v0.31.8 (codex OV-2): thread sourceId through every read + write inside
@@ -1481,7 +1495,7 @@ async function runAutoLink(
   const globalBasename = await isGlobalBasenameEnabled(engine);
   const { candidates, unresolved } = await extractPageLinks(
     slug, fullContent, parsed.frontmatter, parsed.type, resolver,
-    { globalBasename },
+    { globalBasename, packFrontmatterLinks: opts?.packFrontmatterLinks },
   );
 
   // Resolve which targets exist (skip refs to non-existent pages to avoid FK
@@ -5145,7 +5159,14 @@ const get_active_schema_pack: Operation = {
     const { loadConfig } = await import('./config.ts');
     const cfg = loadConfig();
     const sourceOpts: Record<string, unknown> = {};
-    if (ctx.sourceId) sourceOpts.sourceId = ctx.sourceId;
+    if (ctx.sourceId) {
+      sourceOpts.sourceId = ctx.sourceId;
+      // Tier 3: per-source DB override. Threaded into BOTH the
+      // name-only resolution (so `source_tier` reports 'per-source-db'
+      // truthfully) and the manifest load.
+      const { loadPerSourcePackOverrides } = await import('./schema-pack/per-source-config.ts');
+      sourceOpts.perSourceDb = await loadPerSourcePackOverrides(ctx.engine);
+    }
     const resolution = resolveActivePackNameOnly({ cfg, remote: ctx.remote ?? true, ...sourceOpts });
     const pack = await loadActivePack({ cfg, remote: ctx.remote ?? true, ...sourceOpts });
     const primitiveSummary: Record<string, number> = {};
@@ -5234,7 +5255,11 @@ const schema_lint: Operation = {
       const { loadPackFromFile: loader } = await import('./schema-pack/loader.ts');
       manifest = loader(path);
     } else {
-      const resolved = await loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId });
+      const { loadPerSourcePackOverrides } = await import('./schema-pack/per-source-config.ts');
+      const resolved = await loadActivePack({
+        cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId,
+        perSourceDb: ctx.sourceId ? await loadPerSourcePackOverrides(ctx.engine) : undefined,
+      });
       manifest = resolved.manifest;
     }
     // File-plane only over MCP; the engine-aware --with-db opt-in is
@@ -5251,8 +5276,12 @@ const schema_graph: Operation = {
   handler: async (ctx) => {
     const { loadActivePack } = await import('./schema-pack/load-active.ts');
     const { loadConfig } = await import('./config.ts');
+    const { loadPerSourcePackOverrides } = await import('./schema-pack/per-source-config.ts');
     const cfg = loadConfig();
-    const pack = await loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId });
+    const pack = await loadActivePack({
+      cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId,
+      perSourceDb: ctx.sourceId ? await loadPerSourcePackOverrides(ctx.engine) : undefined,
+    });
     const nodes = pack.manifest.page_types.map((t) => ({ name: t.name, primitive: t.primitive }));
     const edges: Array<{ from: string; verb: string; to: string }> = [];
     for (const lt of pack.manifest.link_types) {
@@ -5281,8 +5310,12 @@ const schema_explain_type: Operation = {
   handler: async (ctx, p) => {
     const { loadActivePack } = await import('./schema-pack/load-active.ts');
     const { loadConfig } = await import('./config.ts');
+    const { loadPerSourcePackOverrides } = await import('./schema-pack/per-source-config.ts');
     const cfg = loadConfig();
-    const pack = await loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId });
+    const pack = await loadActivePack({
+      cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId,
+      perSourceDb: ctx.sourceId ? await loadPerSourcePackOverrides(ctx.engine) : undefined,
+    });
     const found = pack.manifest.page_types.find((t) => t.name === p.type);
     if (!found) return { error: 'type_not_found', type: p.type as string, pack: pack.manifest.name };
     return { schema_version: 1, pack: pack.manifest.name, type: found };

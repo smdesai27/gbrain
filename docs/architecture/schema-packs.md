@@ -78,7 +78,7 @@ this chain top-down. First match wins.
 |------|--------|-------|
 | 1 | Per-call `schema_pack` opt | CLI only (`ctx.remote === false`); MCP rejected. |
 | 2 | `GBRAIN_SCHEMA_PACK` env | Process-scope override. |
-| 3 | Per-source DB config key `schema_pack:source:<id>` | New in v0.38. |
+| 3 | Per-source DB config key `schema_pack.source.<id>` | `gbrain config set schema_pack.source.wiki my-pack`. |
 | 4 | Brain-wide DB config key `schema_pack` | |
 | 5 | `gbrain.yml schema:` section | Repo-checked. |
 | 6 | `~/.gbrain/config.json` `schema_pack` field | What `gbrain schema use` writes. |
@@ -95,6 +95,21 @@ Every read + write path consults the active pack at runtime:
 - **`whoknows` / `find_experts`** scopes candidates to `expert_routing:
   true` types in the active pack.
 - **`extract_facts`** runs only on `extractable: true` types.
+- **Frontmatter link extraction** reads the pack's `frontmatter_links`.
+  A rule `{page_type: project, fields: [domains], link_type: about}` makes
+  every `project` page carrying `domains:` emit an `about` edge per value.
+  Runs on `put_page` auto-link (so `gbrain sync` picks it up) and on
+  `gbrain extract links --source db` (which needs `--include-frontmatter`,
+  off by default). Values resolve to a slug in this order: exact slug →
+  `<path_prefix>/<value>` for each `path_prefixes` entry of the type named
+  by the link verb's `inference.target_type` → `<field>/<value>`. A value
+  that resolves to no existing page is SKIPPED and reported as unresolved,
+  never fabricated. Scalar (`domains: x`) and list (`domains: [x, y]`) both
+  work, as do `[[wikilink]]` values and `{name: …}` objects. Pack rules
+  EXTEND the built-in field map rather than override it — the manifest
+  cannot express edge direction, and the built-in `key_people` /
+  `attendees` / `investors` rules are `incoming`, so a same-field pack rule
+  would silently flip existing edges.
 - **`enrichment-service`** routes person/company enrichment based on the
   pack's primitive declarations.
 - **Search hybrid cache** (`knobsHash`) folds in pack name + version

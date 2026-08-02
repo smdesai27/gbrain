@@ -25,6 +25,7 @@
 import { loadConfig } from '../config.ts';
 import type { OperationContext } from '../operations.ts';
 import { loadActivePack } from './load-active.ts';
+import { loadPerSourcePackOverrides } from './per-source-config.ts';
 import type { ResolvedPack } from './registry.ts';
 
 /**
@@ -52,6 +53,10 @@ export async function loadActivePackBestEffort(
       cfg: loadConfig(),
       remote: ctx.remote ?? true,
       sourceId: ctx.sourceId,
+      // Tier 3: per-source DB override (`schema_pack.source.<id>`). Read
+      // only when a source is actually in scope — a whole-brain call has
+      // no source to override and shouldn't pay for the lookup.
+      perSourceDb: ctx.sourceId ? await loadPerSourcePackOverrides(ctx.engine) : undefined,
     });
   } catch {
     return null;

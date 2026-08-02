@@ -15,6 +15,7 @@
 
 import type { OperationContext } from '../operations.ts';
 import { loadActivePack, type LoadActivePackInput } from './load-active.ts';
+import { loadPerSourcePackOverrides } from './per-source-config.ts';
 import { sourceScopeOpts } from '../operations.ts';
 import type { ResolvedPack } from './registry.ts';
 import { loadConfig } from '../config.ts';
@@ -98,12 +99,19 @@ export async function loadActivePackForOp(
       // arbitrary pack selection.
       const { resolveActivePackName } = await import('./registry.ts');
       const cfg = loadConfig();
+      // Tier-3 overrides are read ONCE for the whole comparison. Without
+      // them this loop resolved every source through tier 4 and below, so
+      // two sources carrying DIFFERENT `schema_pack.source.<id>` values
+      // looked identical — the divergence this check exists to catch was
+      // the one kind it could not see.
+      const perSourceDb = await loadPerSourcePackOverrides(ctx.engine);
       const packNames = new Set<string>();
       for (const sid of scope.sourceIds) {
         const res = resolveActivePackName({
           remote: ctx.remote ?? true,
           envVar: process.env.GBRAIN_SCHEMA_PACK?.trim() || undefined,
           sourceId: sid,
+          perSourceDb,
           homeConfig: cfg?.schema_pack?.trim() || undefined,
         });
         packNames.add(res.pack_name);
@@ -125,6 +133,9 @@ export async function loadActivePackForOp(
     remote: ctx.remote ?? true, // fail-closed default
     perCall,
     sourceId,
+    // Tier 3: per-source DB override (`schema_pack.source.<id>`). Sits
+    // BELOW the per-call + env tiers, so the trust gate above still wins.
+    perSourceDb: sourceId ? await loadPerSourcePackOverrides(ctx.engine) : undefined,
   };
   return await loadActivePack(input);
 }
