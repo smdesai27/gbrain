@@ -21,6 +21,7 @@
  *        c. alice@default → ghost-slug records nothing (skip)
  *   5. validateSourceId rejects path-traversal attempts.
  *   6. Reverse-write disk layout: .sources/<id>/<slug>.md for non-default.
+ *   7. reindex-code re-imports each code page into ITS OWN source.
  *
  * PGLite in-memory — no DATABASE_URL required. Canonical R3+R4 pattern.
  */
@@ -34,6 +35,7 @@ import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import { validateSourceId } from '../../src/core/utils.ts';
 import { extractTakesFromDb } from '../../src/core/cycle/extract-takes.ts';
 import { copyMigrationSources } from '../../src/commands/migrate-engine.ts';
+import { runReindexCode } from '../../src/commands/reindex-code.ts';
 
 let engine: PGLiteEngine;
 let migrationTarget: PGLiteEngine;
@@ -270,4 +272,110 @@ describe('multi-source bug class', () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  // --- 7. reindex-code source scoping ------------------------------------
+  //
+  // Pre-fix: fetchCodePages SELECTed every code page across every source
+  // whenever --source was omitted, then handed each row to importCodeFile
+  // with `sourceId: opts.sourceId` — undefined in exactly that case. So the
+  // re-import of a media-corpus page wrote back to 'default'. Two symptoms,
+  // depending on whether the slug already exists under 'default':
+  //   - it does  → the default-source page is SILENTLY overwritten with the
+  //                other source's body, reported as a clean success;
+  //   - it does not → hard failure, `createVersion failed: page "<slug>"
+  //                (source=default) not found`.
+  // Either way the non-default rows are never actually reindexed. This
+  // fixture exercises both (pre-fix: reindexed 2, failed 1, plus a clobber).
+  //
+  // Same shape as the sync.* anchor bug (#2114) and the code-edge source_id
+  // bug: a per-row source read from the DB, then dropped on the write.
+
+  /** Seed the code-page fixture. Two sources, one overlapping slug. */
+  async function seedCodePages(): Promise<void> {
+    // media-corpus ONLY — pre-fix the re-import targeted 'default', where
+    // this slug does not exist, so it hard-failed in createVersion.
+    await engine.putPage('src-alpha-ts', {
+      type: 'code', page_kind: 'code', title: 'src/alpha.ts (typescript)',
+      compiled_truth: 'export function alphaMedia() { return 1; }',
+      timeline: '', frontmatter: { language: 'typescript', file: 'src/alpha.ts' },
+    }, { sourceId: 'media-corpus' });
+    // Same slug in BOTH sources, different bodies — pre-fix the media-corpus
+    // body clobbered the default one.
+    await engine.putPage('src-shared-ts', {
+      type: 'code', page_kind: 'code', title: 'src/shared.ts (typescript)',
+      compiled_truth: 'export function sharedDefault() { return 1; }',
+      timeline: '', frontmatter: { language: 'typescript', file: 'src/shared.ts' },
+    }, { sourceId: 'default' });
+    await engine.putPage('src-shared-ts', {
+      type: 'code', page_kind: 'code', title: 'src/shared.ts (typescript)',
+      compiled_truth: 'export function sharedMedia() { return 2; }',
+      timeline: '', frontmatter: { language: 'typescript', file: 'src/shared.ts' },
+    }, { sourceId: 'media-corpus' });
+  }
+
+  /** (slug, source_id, body) for every code page, ordered. */
+  async function codePageRows(): Promise<Array<{ slug: string; source_id: string; compiled_truth: string }>> {
+    return engine.executeRaw<{ slug: string; source_id: string; compiled_truth: string }>(
+      `SELECT slug, source_id, compiled_truth FROM pages
+        WHERE type = 'code' ORDER BY source_id, slug`,
+    );
+  }
+
+  test('reindex-code with no --source re-imports each page into its OWN source (F12)', async () => {
+    await seedCodePages();
+
+    // No --source: the multi-source path that silently wrote to 'default'.
+    const result = await runReindexCode(engine, { noEmbed: true, force: true, yes: true });
+    expect(result.status).toBe('ok');
+
+    const rows = await codePageRows();
+    const at = (slug: string, source: string) =>
+      rows.find(r => r.slug === slug && r.source_id === source);
+
+    // --- the SILENT half of the bug: cross-source data corruption ---
+    // (a) The default-source page keeps its OWN body. Pre-fix this held
+    //     'sharedMedia' — the media-corpus row's re-import overwrote it.
+    expect(at('src-shared-ts', 'default')?.compiled_truth).toContain('sharedDefault');
+    // (b) The media-corpus row is untouched by its default-source twin.
+    expect(at('src-shared-ts', 'media-corpus')?.compiled_truth).toContain('sharedMedia');
+    // (c) A media-corpus-only page stays media-corpus-only. Pre-fix a
+    //     'default' copy was fabricated here.
+    expect(at('src-alpha-ts', 'media-corpus')).toBeDefined();
+    expect(at('src-alpha-ts', 'default')).toBeUndefined();
+    // (d) No code page leaked into 'default' beyond the one seeded there.
+    expect(rows.filter(r => r.source_id === 'default').map(r => r.slug)).toEqual(['src-shared-ts']);
+
+    // --- the LOUD half: pages whose slug is absent from 'default' hard-fail
+    //     with `createVersion failed: page "..." (source=default) not found`.
+    expect(result.failures ?? []).toEqual([]);
+    expect(result.failed).toBe(0);
+    expect(result.reindexed).toBe(3);
+  }, 120_000);
+
+  test('reindex-code --source scopes to that source and writes back to it (F12)', async () => {
+    await seedCodePages();
+
+    const result = await runReindexCode(engine, {
+      sourceId: 'media-corpus', noEmbed: true, force: true, yes: true,
+    });
+    expect(result.status).toBe('ok');
+    // Assert on `failures` before the count: pre-fix this carried
+    // `createVersion failed: page "..." (source=default) not found`, which
+    // names the bug directly.
+    expect(result.failures ?? []).toEqual([]);
+    expect(result.failed).toBe(0);
+    // Only the two media-corpus code pages are in scope.
+    expect(result.codePages).toBe(2);
+    expect(result.reindexed).toBe(2);
+
+    const rows = await codePageRows();
+    // Nothing crossed into 'default'.
+    expect(rows.filter(r => r.source_id === 'default').map(r => r.slug)).toEqual(['src-shared-ts']);
+    expect(
+      rows.find(r => r.slug === 'src-shared-ts' && r.source_id === 'default')?.compiled_truth,
+    ).toContain('sharedDefault');
+    expect(
+      rows.find(r => r.slug === 'src-shared-ts' && r.source_id === 'media-corpus')?.compiled_truth,
+    ).toContain('sharedMedia');
+  }, 120_000);
 });

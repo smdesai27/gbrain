@@ -122,6 +122,13 @@ interface CodePageRow {
   slug: string;
   compiled_truth: string;
   frontmatter: Record<string, unknown> | null;
+  /**
+   * The source the row actually came from. Load-bearing: with no --source
+   * this SELECT spans EVERY source, so the re-import has to be pinned
+   * per-row or it writes back to 'default'. Same (slug, source_id) pairing
+   * reindex.ts:readBatch and listAllPageRefs use.
+   */
+  source_id: string;
 }
 
 async function fetchCodePages(
@@ -134,7 +141,7 @@ async function fetchCodePages(
   // compiled_truth + frontmatter anyway (not just the Page shape).
   const sourceClause = sourceId ? `AND p.source_id = '${sourceId.replace(/'/g, "''")}'` : '';
   const rows = await engine.executeRaw<CodePageRow>(
-    `SELECT p.slug, p.compiled_truth, p.frontmatter
+    `SELECT p.slug, p.compiled_truth, p.frontmatter, p.source_id
      FROM pages p
      WHERE p.type = 'code' ${sourceClause}
      ORDER BY p.slug
@@ -299,7 +306,15 @@ export async function runReindexCode(
               const result = await importCodeFile(engine, relPath, row.compiled_truth, {
                 noEmbed: opts.noEmbed,
                 force: opts.force,
-                sourceId: opts.sourceId,
+                // Re-import into the source the row came FROM, not the CLI
+                // flag: with no --source, fetchCodePages spans every source
+                // while opts.sourceId is undefined, so importCodeFile pinned
+                // every page to 'default'. That silently rewrote the
+                // default-source page with another source's content (and
+                // left the real page un-reindexed) on multi-source brains.
+                // When --source IS set the WHERE clause already pins
+                // p.source_id, so row.source_id equals it.
+                sourceId: row.source_id,
               });
               if (result.status === 'imported') reindexed++;
               else if (result.status === 'skipped') skipped++;
